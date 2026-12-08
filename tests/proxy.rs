@@ -301,6 +301,10 @@ async fn tunnel_detects_auth_required() {
         async {
             let mut res = http::Response::default();
             *res.status_mut() = http::StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+            res.headers_mut().insert(
+                http::header::PROXY_AUTHENTICATE,
+                http::HeaderValue::from_static("Basic realm=\"proxy\""),
+            );
             res
         }
     });
@@ -318,9 +322,57 @@ async fn tunnel_detects_auth_required() {
 
     assert!(err.is_proxy_connect(), "{err:?}");
     assert!(err.is_proxy_auth(), "{err:?}");
+    assert_eq!(err.status(), None);
+    assert_eq!(
+        err.proxy_connect_status(),
+        Some(wreq::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+    );
+    let headers = err.proxy_connect_headers().unwrap();
+    assert_eq!(
+        headers[http::header::PROXY_AUTHENTICATE],
+        "Basic realm=\"proxy\""
+    );
 }
 
-#[cfg(feature = "socks")]
+#[tokio::test]
+async fn http_proxy_auth_required_is_a_response() {
+    let url = "http://hyper.rs.local/prox";
+    let server = server::http(move |req| {
+        assert_eq!(req.method(), "GET");
+        assert_eq!(req.uri(), url);
+
+        async {
+            let mut res = http::Response::default();
+            *res.status_mut() = http::StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+            res
+        }
+    });
+
+    let proxy = format!("http://{}", server.addr());
+
+    let res = Client::builder()
+        .proxy(wreq::Proxy::http(&proxy).unwrap())
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        res.status(),
+        wreq::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    );
+    let err = res.error_for_status().unwrap_err();
+    assert!(!err.is_proxy_auth(), "{err:?}");
+    assert_eq!(
+        err.status(),
+        Some(wreq::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+    );
+    assert_eq!(err.proxy_connect_status(), None);
+    assert_eq!(err.proxy_connect_headers(), None);
+}
+
 async fn loopback_proxy_error(
     proxy_prefix: &str,
     handshake: impl AsyncFnOnce(tokio::net::TcpStream),
@@ -346,6 +398,20 @@ async fn loopback_proxy_error(
     .await
     .expect("loopback proxy exchange timed out");
     response.unwrap_err()
+}
+
+async fn tunnel_error(response: &[u8]) -> wreq::Error {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    loopback_proxy_error("http://", async |mut stream| {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"CONNECT hyper.rs.local:443 HTTP/1.1\r\n"));
+        stream.write_all(response).await.unwrap();
+    })
+    .await
 }
 
 #[cfg(feature = "socks")]
@@ -497,48 +563,48 @@ async fn tunnel_includes_user_agent() {
 
 #[tokio::test]
 async fn tunnel_reports_proxy_status() {
-    use std::error::Error as _;
+    for status in [
+        wreq::StatusCode::PAYMENT_REQUIRED,
+        wreq::StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let response = [
+            format!("HTTP/1.1 {status}\r\n").as_bytes(),
+            b"Via: 1.1 first\r\nVia: 1.1 second\r\nX-Reason: \xE4\r\n\r\n",
+        ]
+        .concat();
+        let err = tunnel_error(&response).await;
 
-    use netty::proxy::tunnel::TunnelError;
+        assert!(err.is_proxy_connect(), "{err:?}");
+        assert!(!err.is_proxy_auth(), "{err:?}");
+        assert_eq!(err.status(), None);
+        assert_eq!(err.proxy_connect_status(), Some(status));
+        let headers = err.proxy_connect_headers().unwrap();
+        assert_eq!(
+            headers.get_all("via").iter().collect::<Vec<_>>(),
+            ["1.1 first", "1.1 second"]
+        );
+        assert_eq!(headers["x-reason"].as_bytes(), b"\xE4");
+    }
+}
 
-    let url = "https://hyper.rs.local/prox";
+#[tokio::test]
+async fn tunnel_reports_empty_proxy_headers() {
+    let err = tunnel_error(b"HTTP/1.1 503 Service Unavailable\r\n\r\n").await;
 
-    let server = server::http(move |req| {
-        assert_eq!(req.method(), "CONNECT");
-        assert_eq!(req.uri(), "hyper.rs.local:443");
+    assert_eq!(
+        err.proxy_connect_status(),
+        Some(wreq::StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(err.proxy_connect_headers(), Some(&http::HeaderMap::new()));
+}
 
-        async {
-            // reject the tunnel with a status callers can tell apart
-            let mut res = http::Response::default();
-            *res.status_mut() = http::StatusCode::PAYMENT_REQUIRED;
-            res
-        }
-    });
-
-    let proxy = format!("http://{}", server.addr());
-
-    let err = Client::builder()
-        .proxy(wreq::Proxy::https(&proxy).unwrap())
-        .build()
-        .unwrap()
-        .get(url)
-        .send()
-        .await
-        .unwrap_err();
+#[tokio::test]
+async fn tunnel_eof_has_no_proxy_status() {
+    let err = tunnel_error(b"").await;
 
     assert!(err.is_proxy_connect(), "{err:?}");
-    assert!(!err.is_proxy_auth(), "{err:?}");
-    let tunnel_error = std::iter::successors(err.source(), |&source| source.source())
-        .find_map(|source| source.downcast_ref::<TunnelError>());
-    assert!(
-        matches!(
-            tunnel_error,
-            Some(TunnelError::TunnelUnsuccessful(
-                http::StatusCode::PAYMENT_REQUIRED
-            ))
-        ),
-        "{err:?}"
-    );
+    assert_eq!(err.proxy_connect_status(), None);
+    assert_eq!(err.proxy_connect_headers(), None);
 }
 
 #[tokio::test]
@@ -592,6 +658,8 @@ async fn proxy_tunnel_connect_error() {
                 "proxy connect error expected, got: {err:?}"
             );
             assert!(!err.is_proxy_auth(), "{err:?}");
+            assert_eq!(err.proxy_connect_status(), None, "{err:?}");
+            assert_eq!(err.proxy_connect_headers(), None, "{err:?}");
         }
     }
 }
