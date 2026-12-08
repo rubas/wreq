@@ -1,6 +1,6 @@
 use std::{error::Error as StdError, fmt, io};
 
-use http::Uri;
+use http::{HeaderMap, Uri};
 #[cfg(feature = "socks")]
 use netty::proxy::socks::SocksError;
 use netty::{ext::ReasonPhrase, proxy::tunnel::TunnelError};
@@ -248,7 +248,7 @@ impl Error {
         let mut source = self.source();
 
         while let Some(err) = source {
-            if let Some(TunnelError::ProxyAuthRequired) = err.downcast_ref::<TunnelError>() {
+            if let Some(TunnelError::ProxyAuthRequired(_)) = err.downcast_ref::<TunnelError>() {
                 return true;
             }
 
@@ -266,6 +266,30 @@ impl Error {
         }
 
         false
+    }
+
+    /// Returns the status code, if an HTTP CONNECT proxy rejected the tunnel.
+    pub fn proxy_connect_status(&self) -> Option<StatusCode> {
+        self.tunnel_error().and_then(TunnelError::status)
+    }
+
+    /// Returns the response headers, if an HTTP CONNECT proxy rejected the tunnel.
+    pub fn proxy_connect_headers(&self) -> Option<&HeaderMap> {
+        self.tunnel_error().and_then(TunnelError::headers)
+    }
+
+    fn tunnel_error(&self) -> Option<&TunnelError> {
+        let mut source = self.source();
+
+        while let Some(err) = source {
+            if let Some(err) = err.downcast_ref::<TunnelError>() {
+                return Some(err);
+            }
+
+            source = err.source();
+        }
+
+        None
     }
 
     /// Returns true if the error is related to a connection reset.
@@ -570,13 +594,68 @@ mod tests {
 
     #[test]
     fn is_proxy_auth() {
-        let err = Error::request(ProxyConnect(Box::new(TunnelError::ProxyAuthRequired)));
+        let err = Error::request(ProxyConnect(Box::new(TunnelError::ProxyAuthRequired(
+            Box::default(),
+        ))));
         assert!(err.is_proxy_auth());
 
         let err = Error::request(ProxyConnect(Box::new(TunnelError::TunnelUnsuccessful(
             StatusCode::SERVICE_UNAVAILABLE,
+            Box::default(),
         ))));
         assert!(!err.is_proxy_auth());
+    }
+
+    #[test]
+    fn proxy_connect_response() {
+        use http::header::{PROXY_AUTHENTICATE, RETRY_AFTER};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(PROXY_AUTHENTICATE, "Basic realm=\"proxy\"".parse().unwrap());
+        let err = Error::request(ProxyConnect(Box::new(TunnelError::ProxyAuthRequired(
+            Box::new(headers.clone()),
+        ))));
+        assert_eq!(
+            err.proxy_connect_status(),
+            Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        );
+        assert_eq!(err.proxy_connect_headers(), Some(&headers));
+        assert_eq!(err.status(), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "30".parse().unwrap());
+        let err = Error::request(ProxyConnect(Box::new(TunnelError::TunnelUnsuccessful(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Box::new(headers.clone()),
+        ))));
+        assert_eq!(
+            err.proxy_connect_status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(err.proxy_connect_headers(), Some(&headers));
+        assert_eq!(err.status(), None);
+
+        for error in [
+            TunnelError::TunnelUnexpectedEof,
+            TunnelError::Io(io::ErrorKind::ConnectionReset.into()),
+            TunnelError::ProxyHeadersTooLong,
+        ] {
+            let err = Error::request(ProxyConnect(Box::new(error)));
+            assert_eq!(err.proxy_connect_status(), None, "{err:?}");
+            assert_eq!(err.proxy_connect_headers(), None, "{err:?}");
+        }
+
+        let err = Error::status_code(
+            Uri::from_static("http://example.com"),
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            None,
+        );
+        assert_eq!(
+            err.status(),
+            Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        );
+        assert_eq!(err.proxy_connect_status(), None);
+        assert_eq!(err.proxy_connect_headers(), None);
     }
 
     #[cfg(feature = "socks")]
@@ -593,6 +672,21 @@ mod tests {
 
         let err = Error::request(ProxyConnect(Box::new(SocksError::MissingHost)));
         assert!(!err.is_proxy_auth());
+    }
+
+    #[cfg(feature = "socks")]
+    #[test]
+    fn proxy_connect_response_socks() {
+        for error in [
+            SocksError::PasswordAuthFailure(1),
+            SocksError::AuthorizationRequired,
+            SocksError::NoAcceptableAuthMethods,
+            SocksError::MissingHost,
+        ] {
+            let err = Error::request(ProxyConnect(Box::new(error)));
+            assert_eq!(err.proxy_connect_status(), None, "{err:?}");
+            assert_eq!(err.proxy_connect_headers(), None, "{err:?}");
+        }
     }
 
     #[cfg(feature = "socks")]
